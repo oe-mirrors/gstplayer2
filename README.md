@@ -14,7 +14,6 @@
       <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ci.yml"><img alt="Build and test" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ci.yml/badge.svg"></a>
       <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/static-analysis.yml"><img alt="Static analysis" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/static-analysis.yml/badge.svg"></a>
       <br>
-      <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ruff.yml"><img alt="Ruff" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/ruff.yml/badge.svg"></a>
       <a href="https://github.com/oe-mirrors/gstplayer2/actions/workflows/hygiene.yml"><img alt="Hygiene" src="https://github.com/oe-mirrors/gstplayer2/actions/workflows/hygiene.yml/badge.svg"></a>
     </td>
   </tr>
@@ -317,7 +316,6 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 |---|---|
 | [Build and test](.github/workflows/ci.yml) | builds gstplayer2 with the recipe's call (no warning allowed) and with ASan / UBSan, builds gst-ifdsrc, then [`test_gstplayer2.py`](.github/ci/test_gstplayer2.py) plays generated files and an HTTP server's MP4 / HLS / DASH streams on x86_64 and aarch64: headers on every request, the DASH variants, track lists, the DASH audio switch, chapters, the radio title, a closed stdin, growing `ifd://` files, ... |
 | [Static analysis](.github/workflows/static-analysis.yml) | cppcheck and clang-tidy over gstplayer2 and gst-ifdsrc (advisory, findings in the job summary) |
-| [Ruff](.github/workflows/ruff.yml) | lint of the Python test scripts |
 | [Hygiene](.github/workflows/hygiene.yml) / [Normalize](.github/workflows/normalize.yml) | LF line ends, file modes, whitespace of the changed lines; Normalize fixes them on `master` by itself |
 | [SonarCloud](.github/workflows/sonarcloud.yml) | code quality (Automatic Analysis, the workflow takes over once the project is switched to CI-based analysis) |
 | [Create Tag and Release](.github/workflows/tag_release.yml) | a new gstplayer2 version on `master` gets the tag `v<version>` and a release with the commits since the last one |
