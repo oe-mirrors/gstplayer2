@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10046
+VERSION = 10047
 FAILED = []
 
 
@@ -673,6 +673,9 @@ def test_radio_title(tmp):
     print('video with a title tag (no m_t)')
     run = Run([os.path.join(MEDIA, 'chapters.mkv')] + SINKS, timeout=60)
     check('video: no m_t', not run.events('m_t'), repr(run.events('m_t')))
+    print('video with a subtitle track named "English" and -e (no m_t)')
+    run = Run([os.path.join(MEDIA, 'subtitled.mkv'), '-e'] + SINKS, timeout=60)
+    check('subtitle name: no m_t', not run.events('m_t'), repr(run.events('m_t')))
 
 
 def test_playbin3(tmp, base):

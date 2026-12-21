@@ -157,6 +157,9 @@ static gchar *g_chapters_line = NULL;
 static gchar *g_radio_title = NULL;
 static gchar *g_radio_artist = NULL;
 static gchar *g_radio_line = NULL;
+/* the stream has video (VideoSeenHook / VideoSeenPad in streaming threads,
+ * a video codec tag) before its track is counted: no m_t */
+static gint g_video_seen = 0;
 
 static struct
 {
@@ -1588,7 +1591,10 @@ void backend_send_chapters(void)
 
 /* m_t like exteplayer3: only for streams without video (a radio), once the
  * tracks are known, and only when it changed. An ICY StreamTitle comes as
- * one title "Artist - Title". */
+ * one title "Artist - Title". A video stream counts as soon as decodebin
+ * exposes it or a video parser / decoder is plugged: with playbin a MKV was
+ * ready before its video track was counted (v_c came 150 ms later) and its
+ * title went out as m_t. */
 static void RadioTitleSend(void)
 {
     const gchar *sep = NULL;
@@ -1597,7 +1603,8 @@ static void RadioTitleSend(void)
     g_autofree gchar *a = NULL;
     g_autofree gchar *line = NULL;
 
-    if (!g_playback_info.isReady || g_video_num > 0 || (!g_radio_title && !g_radio_artist))
+    if (!g_playback_info.isReady || g_video_num > 0 || g_atomic_int_get(&g_video_seen) ||
+        (!g_radio_title && !g_radio_artist))
     {
         return;
     }
@@ -1662,6 +1669,7 @@ static void RadioReset(void)
     g_clear_pointer(&g_radio_artist, g_free);
     g_clear_pointer(&g_radio_line, g_free);
     g_clear_pointer(&g_chapters_line, g_free);
+    g_atomic_int_set(&g_video_seen, 0);
 }
 
 /* the TS seek through READY prerolled: the audio stream chosen before (only
@@ -2214,6 +2222,32 @@ static void busOnBuffering(GstMessage *msg)
     }
 }
 
+/* tags that reached the subtitle or the video sink, or name a subtitle /
+ * video codec: the name of such a track (a MKV subtitle track "English"
+ * comes to subsink without a codec) is no song (m_t) */
+static gboolean TagsOfPictureOrText(GstObject *src, const GstTagList *tags)
+{
+    if (gst_tag_list_get_tag_size(tags, GST_TAG_SUBTITLE_CODEC) > 0 ||
+        gst_tag_list_get_tag_size(tags, GST_TAG_VIDEO_CODEC) > 0)
+    {
+        return TRUE;
+    }
+    if (src && g_subsink && src == GST_OBJECT(g_subsink))
+    {
+        return TRUE;
+    }
+    if (src && GST_IS_ELEMENT(src))
+    {
+        GstElementFactory *factory = gst_element_get_factory(GST_ELEMENT(src));
+        const gchar *klass = factory ? gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS) : NULL;
+        if (klass && strstr(klass, "Sink") && (strstr(klass, "Video") || strstr(klass, "Subtitle")))
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
 {
     switch (GST_MESSAGE_TYPE(msg))
@@ -2224,7 +2258,14 @@ static gboolean gstBusCall(G_GNUC_UNUSED GstBus *bus, GstMessage *msg)
         gst_message_parse_tag(msg, &tags);
         if (tags)
         {
-            RadioTagsTake(tags);
+            if (gst_tag_list_get_tag_size(tags, GST_TAG_VIDEO_CODEC) > 0)
+            {
+                g_atomic_int_set(&g_video_seen, 1);
+            }
+            if (!TagsOfPictureOrText(GST_MESSAGE_SRC(msg), tags))
+            {
+                RadioTagsTake(tags);
+            }
         }
         break;
     }
@@ -3885,6 +3926,45 @@ static GstPadProbeReturn AvcCSinkProbe(GstPad *pad, GstPadProbeInfo *info, gpoin
     return GST_PAD_PROBE_OK;
 }
 
+/* deep-element-added of playbin / playbin3 and of the DASH pipeline: a
+ * video parser or decoder means the stream has video (m_t only without),
+ * before playbin has a video pad; a cover picture plugs an image decoder */
+static void VideoSeenPad(G_GNUC_UNUSED GstElement *element, GstPad *pad, G_GNUC_UNUSED gpointer data)
+{
+    GstCaps *caps = gst_pad_get_current_caps(pad);
+    if (!caps)
+    {
+        caps = gst_pad_query_caps(pad, NULL);
+    }
+    if (caps)
+    {
+        const GstStructure *str = gst_caps_get_size(caps) > 0 ? gst_caps_get_structure(caps, 0) : NULL;
+        if (str && g_str_has_prefix(gst_structure_get_name(str), "video/"))
+        {
+            g_atomic_int_set(&g_video_seen, 1);
+        }
+        gst_caps_unref(caps);
+    }
+}
+
+static void VideoSeenHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element, G_GNUC_UNUSED gpointer data)
+{
+    GstElementFactory *factory = gst_element_get_factory(element);
+    const gchar *klass = factory ? gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS) : NULL;
+    if (klass && strstr(klass, "Video") && !strstr(klass, "Sink") &&
+        (strstr(klass, "Parser") || strstr(klass, "Decoder")))
+    {
+        g_atomic_int_set(&g_video_seen, 1);
+    }
+    /* playbin's decodebin exposes the video pad with the audio pad, before
+     * the preroll - a sink that takes the stream as it is (dvbvideosink and
+     * MKV H.264) plugs no parser */
+    if (factory && !strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "decodebin"))
+    {
+        g_signal_connect(element, "pad-added", G_CALLBACK(VideoSeenPad), NULL);
+    }
+}
+
 /* deep-element-added of playbin / playbin3 and of the DASH pipeline: the
  * receiver's video sink */
 static void AvcCSinkHook(G_GNUC_UNUSED GstBin *bin, G_GNUC_UNUSED GstBin *subBin, GstElement *element, G_GNUC_UNUSED gpointer data)
@@ -4096,6 +4176,7 @@ static int playDash(const gchar *filename, const gchar *videosink, const gchar *
     if (!g_gst_playbin) return -1;
     g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(Ac3ParseHook), NULL);
     g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(AvcCSinkHook), NULL);
+    g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(VideoSeenHook), NULL);
     if (g_ptr_http_header_fields)
     {
         g_autoptr(GstElement) dashsrc = gst_bin_get_by_name(GST_BIN(g_gst_playbin), "dashsrc");
@@ -4259,6 +4340,7 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(SubDemuxHook), NULL);
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(TsDemuxHook), NULL);
         g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(AvcCSinkHook), NULL);
+        g_signal_connect(g_gst_playbin, "deep-element-added", G_CALLBACK(VideoSeenHook), NULL);
     }
     if(g_gst_playbin && g_is_pb3)
     {

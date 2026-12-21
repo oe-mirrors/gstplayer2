@@ -158,6 +158,10 @@ jobs:
           ffmpeg -v error -y $V $A -i $m/chapters.txt -map 0:v -map 1:a -map_chapters 2 -c:v libx264 -g 50 \
             -pix_fmt yuv420p -c:a aac $m/chapters.mkv
           ffmpeg -v error -y $A -c:a libmp3lame -metadata title="Song Title" -metadata artist="Some Artist" $m/radio.mp3
+          # an MKV with video and a subtitle track named "English" (its name is no m_t)
+          printf '1\n00:00:01,000 --> 00:00:03,000\nEnglish one\n\n2\n00:00:05,000 --> 00:00:07,000\nEnglish two\n' > $m/subs.srt
+          ffmpeg -v error -y $V $A -i $m/subs.srt -map 0:v -map 1:a -map 2:s -c:v libx264 -g 50 -pix_fmt yuv420p \
+            -c:a aac -c:s srt -metadata:s:s:0 language=eng -metadata:s:s:0 title=English $m/subtitled.mkv
           # CENC (cenc-aes-ctr) of a.mp4 for --key (key / KID in test_gstplayer2.py); fragmented as
           # DASH / CENC MP4 are: qtdemux gives the per-sample info (IV, subsamples) only from moof/senc
           ffmpeg -v error -y -i $m/a.mp4 -c copy -encryption_scheme cenc-aes-ctr \

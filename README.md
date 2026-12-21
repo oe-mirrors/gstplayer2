@@ -4,6 +4,7 @@
 <p align="center">
   <a href="https://github.com/oe-mirrors/gstplayer2"><img alt="Repository size" src="https://img.shields.io/github/repo-size/oe-mirrors/gstplayer2.svg"></a>
   <a href="https://visitorbadge.io/status?path=https://github.com/oe-mirrors/gstplayer2"><img alt="Views" src="https://api.visitorbadge.io/api/visitors?path=https://github.com/oe-mirrors/gstplayer2&label=Views&countColor=blue&style=flat"></a>
+  <a href="https://visitorbadge.io/status?path=https://github.com/oe-mirrors/gstplayer2"><img alt="Visitors today" src="https://api.visitorbadge.io/api/daily?path=https://github.com/oe-mirrors/gstplayer2&label=Visitors%20Today&countColor=blue&style=flat"></a>
 </p>
 
 <div align="center">
@@ -327,6 +328,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 
 | Version | Changes |
 |---|---|
+| 10047 | `m_t` only for a stream without video: the video counts as soon as decodebin exposes it (with playbin a MKV was ready before its video track was counted, and its title or the name of its subtitle track went out as the song); the tags that reach the subtitle or video sink are no song |
 | 10046 | H.264 in MKV / MP4 with more than one SPS or PPS in the avcC (ffmpeg remuxes of TS recordings write them twice): `dvbvideosink` reads exactly one of each and set no codec data - black picture under playbin, an early end without audio; the sink now gets the first SPS and the first PPS |
 | 10045 | fixes from a full code review: picture subtitles - sizes from the stream are checked (a 1x1 canvas scaled a rectangle past 4 GB on 32-bit boxes), a page budget and no repeated objects; CENC MP4 / `-x` pairs - 64-bit box sizes no longer wrap (endless loop), sample tables bounded; the playlist proxy fetches only http(s) URIs from remote playlists, has timeouts, a line limit and at most 16 clients, stops at exit; base64 keys with `=` padding; seeks: a stale EOS from before a seek, an EOS after an error that schedules a restart, `p` / `c` during winding and slow motion, seeks while a READY reseek prerolls, the audio track of a READY reseek set in PLAYING; a restart keeps the pause; DASH audio switch drops the old sink; live reconnect counts its last try right; TS HDMV PMT fix across buffer boundaries (push mode); JSON strings are valid UTF-8; commands: `s-1` cancels a pending subtitle switch, ids out of range answer -1, `g` / `k` / `f` without a number or with nan/inf are ignored, `f0` = `f1`, lines are read whole, `i` answers PLAYBACK_INFO, `l` answers 0 for an unknown length once open, `-i` is a list position as documented; log: no credentials from the URL path in the start summary, SIGPIPE ignored. **gst-ifdsrc 1.1.3:** seeks past 2 GB, a seek back after a seek past the written end, buffer offsets after seeks |
 | 10044 | Blu-ray TS (`.m2ts`, HDMV): AC-3 audio (type 0x81 without an AC-3 descriptor) is listed and decoded as AC-3 ("Dolby Digital") instead of E-AC-3, DTS audio (type 0x82) gets a track - tsdemux made no pad for it, the second track was missing and could not be selected |
