@@ -126,7 +126,7 @@ static void dashPlayWaitTick(void);
  * first one); the restart after its error plays the MPD with playbin3 */
 static gboolean g_dash_new_period = FALSE;
 static gboolean g_dash_pb3_fallback = FALSE;
-/* -x: the video is WebM (DrmPairMpd) - played with playbin3 */
+/* -x: the video is WebM (DrmPair) - played with playbin3 */
 static gboolean g_webm_pair = FALSE;
 static void windStop(const gboolean seekBack);
 static void windTick(void);
@@ -660,6 +660,18 @@ void gstApplyHttpHeaders(GstElement *element)
     if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "ssl-strict") != 0)
     {
         g_object_set(G_OBJECT(element), "ssl-strict", FALSE, NULL);
+    }
+    if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "extra-headers") != 0)
+    {
+        /* the demuxers send the playlist's address as Referer: that of the
+         * own proxy is none for a server */
+        g_autoptr(GstStructure) set = NULL;
+        g_object_get(element, "extra-headers", &set, NULL);
+        if (set && DrmOwnUri(gst_structure_get_string(set, "Referer")))
+        {
+            gst_structure_remove_field(set, "Referer");
+            g_object_set(element, "extra-headers", set, NULL);
+        }
     }
     if (!g_ptr_http_header_fields)
     {
@@ -1253,6 +1265,14 @@ static void stripAdMarkers(GstElement *element)
     g_value_unset(&v);
     g_signal_connect(element, "pad-added", G_CALLBACK(adMarkerPadAdded), NULL);
 }
+
+/*
+ * HLS: at most this much time in the buffer. A sound of its own (EXT-X-MEDIA,
+ * -x) has its own queue, and a stream with a length starts when every queue is
+ * full: E2iPlayer's -d 18000 -s 10240 waited for 10 MB of AAC (ten minutes of
+ * sound) while the full video queue stood - a VixSrc film never started.
+ */
+#define HLS_BUFFER_MAX_S 20
 
 /*
  * The multiqueue of decodebin: at most MQ_MAX_BYTES. decodebin sets no byte
@@ -1889,7 +1909,7 @@ static void busOnError(GstMessage *msg)
      * Played on with playbin3 (its dashdemux2 goes through the
      * periods) from where it was */
     else if (isDashPipeline() && g_dash_new_period && !g_dash_pb3_fallback &&
-             GST_MESSAGE_SRC(msg) == GST_OBJECT(g_dash.demux) && hasFactory("playbin3"))
+             GST_MESSAGE_SRC(msg) == GST_OBJECT(g_dash.demux) && hasFactory("playbin3") && hasFactory("dashdemux2"))
     {
         fatal = FALSE;
         g_dash_pb3_fallback = TRUE;
@@ -2470,6 +2490,13 @@ static gboolean isDashUri(const gchar* uri)
     path = g_ascii_strdown(uri, end ? (gssize)(end - uri) : -1);
     /* the pipeline starts with souphttpsrc; local .mpd files go to playbin */
     return (g_str_has_prefix(path, "http://") || g_str_has_prefix(path, "https://")) && g_str_has_suffix(path, ".mpd");
+}
+
+/* an http(s) .m3u8 by its path (-x with two playlists: the proxy's) */
+static gboolean isHlsPath(const gchar *uri)
+{
+    g_autofree gchar *path = g_ascii_strdown(uri, (gssize)strcspn(uri, "?#"));
+    return (g_str_has_prefix(path, "http://") || g_str_has_prefix(path, "https://")) && g_str_has_suffix(path, ".m3u8");
 }
 
 static void gstSetBoolIfAvailable(GstElement* element, const gchar* property, gboolean value)
@@ -4152,7 +4179,10 @@ static void choosePipeline(const gchar *filename)
         pb3 = TRUE;
     }
     g_is_pb3 = FALSE;
-    if (pb3 || (g_dash_pb3_fallback && dash))
+    /* an MPD for playbin3 (YouTube's pair) needs dashdemux2, a package of its
+     * own that an image may not have: the own DASH pipeline then (it only
+     * cannot fast forward these) instead of "missing a plug-in" */
+    if (pb3 || (g_dash_pb3_fallback && dash && hasFactory("dashdemux2")))
     {
         if (hasFactory("playbin3"))
         {
@@ -4286,15 +4316,16 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
         /* keys in the MPD / HLS playlists; HLS CENC then plays through the
          * playlist proxy. A restart passes the proxy URI: kept, not freed */
         static gchar *s_prepared = NULL;
-        gchar *prepared = g_audio_uri ? DrmPairMpd(filename, g_audio_uri, &g_webm_pair) : NULL;
+        gboolean pairPb3 = FALSE;
+        gchar *prepared = g_audio_uri ? DrmPair(filename, g_audio_uri, &g_webm_pair, &pairPb3) : NULL;
         if (prepared)
         {
-            /* the audio is in the MPD now (a restart plays the MPD alone).
-             * playbin3: the own DASH pipeline (dashdemux) brings new pads
-             * on a fast forward seek of its SegmentBase streams and stops
-             * (not linked) */
+            /* the audio is in the manifest now (a restart plays that alone) */
             g_clear_pointer(&g_audio_uri, g_free);
-            g_dash_pb3_fallback = TRUE;
+            if (pairPb3)
+            {
+                g_dash_pb3_fallback = TRUE;
+            }
         }
         else
         {
@@ -4327,8 +4358,8 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
     {
         if (g_audio_uri)
         {
-            /* the MPD has its own audio adaptation sets */
-            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"-x is not used with a DASH manifest\"}}\n");
+            /* no second MPD that fits (DrmPair) */
+            fprintf(stderr, "{\"GST_WARNING\":{\"msg\":\"-x is not used: no DASH manifest that fits the video\"}}\n");
         }
         return playDash(filename, videosink, audiosink);
     }
@@ -4398,6 +4429,10 @@ int backend_play(gchar *filename, gchar *download_buffer_path, guint64 ring_buff
                  * limit for queue2, only the size counts - a live stream or a
                  * file without a length fills -s 8192 at its own bit rate and
                  * the start waited about 40 s for 100 % */
+                if (buffer_duration > HLS_BUFFER_MAX_S && isHlsPath(filename))
+                {
+                    buffer_duration = HLS_BUFFER_MAX_S;
+                }
                 if(buffer_duration > 0)
                 {
                     g_object_set(G_OBJECT(g_gst_playbin), "buffer-duration", buffer_duration * GST_SECOND, NULL);

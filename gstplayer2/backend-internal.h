@@ -183,8 +183,11 @@ gboolean CencMoovSample(const gchar *upstream, guint trackId, GstClockTime dts, 
  * REDIRECTED: the URI is the playlist's redirect target (a restart goes
  * to the given one again) */
 gchar *DrmPrepare(const gchar *uri, gboolean *redirected);
-/* -x video + audio MP4 with an index: the URI of one MPD for both, or NULL */
-gchar *DrmPairMpd(const gchar *video, const gchar *audio, gboolean *webm);
+/* -x: two HLS playlists, two MPDs or two MP4 with an index: the URI of one
+ * manifest for both, or NULL; PB3: it needs playbin3 */
+gchar *DrmPair(const gchar *video, const gchar *audio, gboolean *webm, gboolean *pb3);
+/* a URL of the playlist proxy */
+gboolean DrmOwnUri(const gchar *uri);
 /* WebM video in the last MPD: no Representation switches */
 gboolean DrmMpdWebm(void);
 /* -M: the largest video a WebM MPD keeps (0: any) */

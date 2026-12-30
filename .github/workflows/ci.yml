@@ -171,6 +171,25 @@ jobs:
           python3 .github/ci/add_pssh.py $m/enc-nopssh.mp4 $m/enc.mp4 ffeeddccbbaa99887766554433221100
           # HLS fMP4 playlists over its fragments behind SAMPLE-AES key URIs
           python3 .github/ci/make_hls_cenc.py $m ffeeddccbbaa99887766554433221100 a0b1c2d3e4f5061728394a5b6c7d8e9f
+          # an HLS film with a sound of its own, long enough not to end in the buffer
+          mkdir -p $m/hlslong
+          ffmpeg -v error -f lavfi -i testsrc=d=120:s=320x240:r=25 -f lavfi -i sine=f=440:d=120 \
+            -c:v libx264 -preset ultrafast -g 50 -pix_fmt yuv420p -c:a aac -shortest $m/long.mp4
+          L="-c copy -f hls -hls_time 2 -hls_playlist_type vod"
+          ffmpeg -v error -i $m/long.mp4 -an $L -hls_segment_filename "$m/hlslong/chunk-v%d.ts" $m/hlslong/v.m3u8
+          ffmpeg -v error -i $m/long.mp4 -vn $L -hls_segment_filename "$m/hlslong/chunk-a%d.ts" $m/hlslong/a.m3u8
+          # -x with two HLS playlists: MPEG-TS, AES-128, fMP4 with segments named .jpg
+          mkdir -p $m/hlspair $m/hlsaes $m/hlsjpg
+          printf '0123456789abcdef' > $m/hlsaes/enc.key
+          printf 'enc.key\n%s\n' $m/hlsaes/enc.key > $m/hlsaes/keyinfo
+          H="-c copy -f hls -hls_time 2 -hls_playlist_type vod"
+          for s in v:-an a:-vn; do
+            n=${s%%:*}; o=${s#*:}
+            ffmpeg -v error -i $m/b.mp4 $o $H $m/hlspair/$n.m3u8
+            ffmpeg -v error -i $m/b.mp4 $o $H -hls_key_info_file $m/hlsaes/keyinfo $m/hlsaes/$n.m3u8
+            ffmpeg -v error -i $m/b.mp4 $o $H -hls_segment_type fmp4 -hls_fmp4_init_filename $n-init.jpg \
+              -hls_segment_filename "$m/hlsjpg/$n-%d.jpg" $m/hlsjpg/$n.m3u8
+          done
           ls -R $m
 
       - name: tests (gstplayer2)

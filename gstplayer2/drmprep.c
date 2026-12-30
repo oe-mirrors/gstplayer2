@@ -20,6 +20,8 @@
 #define FETCH_WAIT_S    20
 #define HARVEST_MAX     16
 #define PX_DOC          "doc:"
+#define PX_PAIR         "pair:"
+#define PX_KEY          "key:"
 #define PAIR_HEAD       (64 * 1024)
 #define PX_CLIENTS_MAX  16
 #define PX_LINE_MAX     4096
@@ -109,12 +111,6 @@ static gchar *Fetch(const gchar *uri, gsize *len)
     return FetchR(uri, len, FETCH_MAX, NULL);
 }
 
-/* the first LIMIT bytes (less: the whole resource), NUL-terminated */
-static gchar *FetchN(const gchar *uri, gsize *len, gsize limit)
-{
-    return FetchR(uri, len, limit, NULL);
-}
-
 /* the target of the source's last redirect, NULL without one */
 static gchar *FetchRedirect(GstElement *src)
 {
@@ -128,8 +124,9 @@ static gchar *FetchRedirect(GstElement *src)
     return target;
 }
 
-/* FetchN; FINAL (when given) gets the URI the data came from after
- * redirects, NULL without one */
+/* the first LIMIT bytes (less: the whole resource), NUL-terminated; FINAL
+ * (when given) gets the URI the data came from after redirects, NULL
+ * without one */
 static gchar *FetchR(const gchar *uri, gsize *len, gsize limit, gchar **final)
 {
     GstElement *pipe;
@@ -369,11 +366,28 @@ static gboolean MpdUri(const gchar *uri)
     return HttpPathEndsWith(uri, ".mpd");
 }
 
-/* NULL for an origin that is not http(s) (or a "doc:" made here) */
+/* a manifest made here (DrmPair): the text itself, or two MPDs to merge */
+static gboolean PxMade(const gchar *origin)
+{
+    return g_str_has_prefix(origin, PX_DOC) || g_str_has_prefix(origin, PX_PAIR);
+}
+
+/* an AES-128 key file of a rewritten playlist */
+static gboolean PxKey(const gchar *origin)
+{
+    return g_str_has_prefix(origin, PX_KEY);
+}
+
+static gboolean PxMpd(const gchar *origin)
+{
+    return MpdUri(origin) || (PxMade(origin) && !g_str_has_prefix(origin, PX_DOC "#EXTM3U"));
+}
+
+/* NULL for an origin that is not http(s) (or made here) */
 static gchar *ProxyUrl(const gchar *origin)
 {
     guint i;
-    if (!HttpUri(origin) && !g_str_has_prefix(origin, PX_DOC))
+    if (!HttpUri(origin) && !PxMade(origin) && !PxKey(origin))
     {
         return NULL;
     }
@@ -390,10 +404,9 @@ static gchar *ProxyUrl(const gchar *origin)
         g_ptr_array_add(g_px_origin, g_strdup(origin));
     }
     g_mutex_unlock(&g_px_lock);
-    /* the suffix tells the player which pipeline it is; "doc:" = an MPD made
-     * here (DrmPairMpd), served as it is */
+    /* the suffix tells the player which pipeline it is */
     return g_strdup_printf("http://127.0.0.1:%u/p/%u.%s", g_px_port, i,
-                           (MpdUri(origin) || g_str_has_prefix(origin, PX_DOC)) ? "mpd" : "m3u8");
+                           PxKey(origin) ? "key" : PxMpd(origin) ? "mpd" : "m3u8");
 }
 
 /* the number in ATTR="..." of the tag that starts at TAG, 0 without one */
@@ -644,7 +657,14 @@ static gboolean TagUri(GString *out, const gchar *line, const gchar *base, gbool
         return FALSE;
     }
     g_string_append_len(out, line, a - line);
-    if (playlist)
+    if (!playlist && HttpUri(res) && g_str_has_prefix(line, "#EXT-X-KEY:METHOD=AES-128"))
+    {
+        /* hlsdemux asks for keys (as for playlists) without the -H headers */
+        g_autofree gchar *key = g_strconcat(PX_KEY, res, NULL);
+        g_autofree gchar *px = ProxyUrl(key);
+        g_string_append(out, px ? px : res);
+    }
+    else if (playlist)
     {
         g_autofree gchar *px = ProxyUrl(res);
         g_string_append(out, px ? px : res);
@@ -785,6 +805,8 @@ static gchar *ProxyLine(GDataInputStream *din)
     return NULL;
 }
 
+static gchar *MpdMergeFetch(const gchar *origin);
+
 static gpointer ProxyClient(gpointer data)
 {
     GSocketConnection *conn = data;
@@ -840,13 +862,27 @@ static gpointer ProxyClient(gpointer data)
     else if (g_str_has_prefix(origin, PX_DOC))
     {
         const gchar *doc = origin + strlen(PX_DOC);
-        ProxyReply(os, "200 OK", "application/dash+xml", doc, strlen(doc));
+        ProxyReply(os, "200 OK", PxMpd(origin) ? "application/dash+xml" : "application/vnd.apple.mpegurl", doc, strlen(doc));
+    }
+    else if (g_str_has_prefix(origin, PX_PAIR))
+    {
+        g_autofree gchar *body = MpdMergeFetch(origin);
+        ProxyReply(os, body ? "200 OK" : "502 Bad Gateway", "application/dash+xml", body, body ? strlen(body) : 0);
+    }
+    else if (PxKey(origin))
+    {
+        gsize len = 0;
+        g_autofree gchar *key = Fetch(origin + strlen(PX_KEY), &len);
+        ProxyReply(os, key ? "200 OK" : "502 Bad Gateway", "application/octet-stream", key, len);
     }
     else
     {
-        g_autofree gchar *text = Fetch(origin, NULL);
+        /* relative URIs count from where the playlist came from */
+        g_autofree gchar *final = NULL;
+        g_autofree gchar *text = FetchR(origin, NULL, FETCH_MAX, &final);
+        const gchar *base = final ? final : origin;
         gboolean mpd = MpdUri(origin);
-        g_autofree gchar *body = !text ? NULL : mpd ? MpdWebmRewrite(text, origin) : HlsRewrite(text, origin, TRUE);
+        g_autofree gchar *body = !text ? NULL : mpd ? MpdWebmRewrite(text, base) : HlsRewrite(text, base, TRUE);
         if (mpd && text && !body)
         {
             body = g_strdup(text); /* nothing to change (any more) */
@@ -950,6 +986,13 @@ void DrmProxyStop(void)
     }
 }
 
+/* a URL of the proxy */
+gboolean DrmOwnUri(const gchar *uri)
+{
+    g_autofree gchar *own = g_px_port ? g_strdup_printf("http://127.0.0.1:%u/", g_px_port) : NULL;
+    return own && uri && g_str_has_prefix(uri, own);
+}
+
 /* ---- entry points ---- */
 
 static gboolean HttpPathEndsWith(const gchar *uri, const gchar *suffix)
@@ -996,13 +1039,9 @@ gchar *DrmPrepare(const gchar *uri, gboolean *redirected)
     {
         *redirected = FALSE;
     }
-    if (g_px_port)
+    if (DrmOwnUri(uri))
     {
-        g_autofree gchar *own = g_strdup_printf("http://127.0.0.1:%u/", g_px_port);
-        if (g_str_has_prefix(uri, own))
-        {
-            return NULL;
-        }
+        return NULL;
     }
     g_mpd_webm = FALSE;
     g_prep_cancel = FALSE;
@@ -1231,18 +1270,6 @@ static gboolean Mp4Head(const guint8 *d, gsize n, Mp4Head_t *h)
     return FALSE;
 }
 
-static gboolean PairHead(const gchar *uri, Mp4Head_t *h, gboolean *ebml)
-{
-    gsize len = 0;
-    g_autofree gchar *head = FetchN(uri, &len, PAIR_HEAD);
-    if (ebml)
-    {
-        /* the EBML magic: a WebM / Matroska file */
-        *ebml = head && len >= 4 && 0 == memcmp(head, "\x1a\x45\xdf\xa3", 4);
-    }
-    return head && Mp4Head((const guint8 *)head, len, h);
-}
-
 static gchar *PairRep(const gchar *mime, const gchar *id, guint bandwidth, const gchar *uri, const Mp4Head_t *h)
 {
     g_autofree gchar *base = g_markup_escape_text(uri, -1);
@@ -1256,38 +1283,437 @@ static gchar *PairRep(const gchar *mime, const gchar *id, guint bandwidth, const
                            mime, id, bandwidth, base, h->sidx_start, h->sidx_end, h->sidx_start - 1);
 }
 
-/*
- * -x with a video and an audio MP4 that both start with an index (YouTube's
- * DASH files, "&suburi=" from the YouTube plugin): one on-demand MPD for both
- * through the proxy. With playbin's suburi the two qtdemux play in push mode
- * and cannot seek fragments - every seek and fast forward failed; dashdemux
- * seeks by the index. NULL: not such a pair, played as before; *webm then
- * says whether the video is WebM (YouTube's VP9).
- */
-gchar *DrmPairMpd(const gchar *video, const gchar *audio, gboolean *webm)
+/* ---- -x: separate video and audio as one manifest ---- */
+
+typedef enum
 {
-    Mp4Head_t vh;
-    Mp4Head_t ah;
-    gboolean ok;
+    PAIR_FILE,
+    PAIR_HLS,
+    PAIR_DASH
+} PairKind_t;
+
+/* by the content: playlist links often have no extension (/playlist/1?type=video) */
+static PairKind_t PairKind(const gchar *text)
+{
+    if (!text)
+    {
+        return PAIR_FILE;
+    }
+    if (g_str_has_prefix(text, "\xef\xbb\xbf"))
+    {
+        text += 3;
+    }
+    while (g_ascii_isspace(*text))
+    {
+        ++text;
+    }
+    if (g_str_has_prefix(text, "#EXTM3U"))
+    {
+        return PAIR_HLS;
+    }
+    return ('<' == *text && strstr(text, "<MPD")) ? PAIR_DASH : PAIR_FILE;
+}
+
+/* one of the two media playlists as the master names it: through the proxy,
+ * hlsdemux asks for the playlists below a master without the -H headers */
+static gchar *PairHlsUri(const gchar *uri, const gchar *final, const gchar *text)
+{
+    if (HlsNeedsProxy(text))
+    {
+        /* the keys now, before any segment */
+        g_autofree gchar *taken = HlsRewrite(text, final ? final : uri, TRUE);
+    }
+    return ProxyUrl(uri);
+}
+
+/* a master playlist with the video as its variant and the audio as its
+ * rendition: one HLS stream for the demuxer (seeks, buffering, one clock) */
+static gchar *PairHls(const gchar *video, const gchar *audio)
+{
+    g_autofree gchar *doc = g_strdup_printf(PX_DOC "#EXTM3U\n"
+                          "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%s\"\n"
+                          "#EXT-X-STREAM-INF:BANDWIDTH=4000000,AUDIO=\"audio\"\n%s\n", audio, video);
+    return ProxyUrl(doc);
+}
+
+/* the text between P and END without "&amp;" */
+static gchar *XmlPlain(const gchar *p, const gchar *end)
+{
+    g_autofree gchar *raw = g_strndup(p, (gsize)(end - p));
+    g_auto(GStrv) parts = g_strsplit(g_strstrip(raw), "&amp;", -1);
+    return g_strjoinv("&", parts);
+}
+
+/* the first BaseURL between P and END, joined to BASE (BASE without one) */
+static gchar *MpdBase(const gchar *p, const gchar *end, const gchar *base)
+{
+    const gchar *b = g_strstr_len(p, end - p, "<BaseURL");
+    const gchar *gt = b ? g_strstr_len(b, end - b, ">") : NULL;
+    const gchar *close = gt ? g_strstr_len(gt, end - gt, "</BaseURL>") : NULL;
+    g_autofree gchar *rel = close ? XmlPlain(gt + 1, close) : NULL;
+    gchar *abs = rel ? gst_uri_join_strings(base, rel) : NULL;
+    return abs ? abs : g_strdup(base);
+}
+
+/* the value of NAME="..." in the start tag at TAG, NULL without one */
+static gchar *XmlAttr(const gchar *tag, const gchar *name)
+{
+    const gchar *gt = strchr(tag, '>');
+    g_autofree gchar *head = gt ? g_strndup(tag, (gsize)(gt - tag)) : NULL;
+    g_autofree gchar *needle = g_strdup_printf("%s=\"", name);
+    for (const gchar *a = head ? strstr(head, needle) : NULL; a; a = strstr(a + 1, needle))
+    {
+        if (a > head && g_ascii_isspace(a[-1]))
+        {
+            const gchar *v = a + strlen(needle);
+            const gchar *e = strchr(v, '"');
+            return e ? g_strndup(v, (gsize)(e - v)) : NULL;
+        }
+    }
+    return NULL;
+}
+
+static const gchar *NextPeriod(const gchar *p)
+{
+    while ((p = strstr(p, "<Period")))
+    {
+        gchar c = p[strlen("<Period")];
+        if (g_ascii_isspace(c) || '>' == c || '/' == c)
+        {
+            return p;
+        }
+        ++p;
+    }
+    return NULL;
+}
+
+static gboolean SetIs(const gchar *block, const gchar *what)
+{
+    g_autofree gchar *type = g_strdup_printf("contentType=\"%s\"", what);
+    g_autofree gchar *mime = g_strdup_printf("mimeType=\"%s/", what);
+    return strstr(block, type) || strstr(block, mime);
+}
+
+/* an AdaptationSet with its place as an absolute BaseURL */
+static void SetAbsolute(GString *out, const gchar *block, const gchar *periodBase)
+{
+    const gchar *gt = strchr(block, '>');
+    const gchar *rep = NextRep(block);
+    const gchar *p;
+    const gchar *b;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *esc = NULL;
+    if (!gt || !rep || rep < gt)
+    {
+        g_string_append(out, block);
+        return;
+    }
+    base = MpdBase(gt, rep, periodBase);
+    esc = g_markup_escape_text(base, -1);
+    p = gt + 1;
+    g_string_append_len(out, block, p - block);
+    g_string_append_printf(out, "<BaseURL>%s</BaseURL>", esc);
+    while ((b = g_strstr_len(p, rep - p, "<BaseURL")))
+    {
+        const gchar *e = g_strstr_len(b, rep - b, "</BaseURL>");
+        if (!e)
+        {
+            break;
+        }
+        g_string_append_len(out, p, b - p);
+        p = e + strlen("</BaseURL>");
+    }
+    g_string_append(out, p);
+}
+
+/* the AdaptationSets of the period P..END: from the video MPD all but the
+ * audio ones, from the audio MPD only the audio ones; the number of sets of
+ * the wanted kind */
+static guint PeriodSets(GString *out, const gchar *p, const gchar *end, const gchar *mpdBase, gboolean video)
+{
+    g_autofree gchar *period = g_strndup(p, (gsize)(end - p));
+    const gchar *set = strstr(period, "<AdaptationSet");
+    g_autofree gchar *base = set ? MpdBase(period, set, mpdBase) : NULL;
+    guint n = 0;
+    while (set)
+    {
+        const gchar *setEnd = ElementEnd(set, "AdaptationSet", NULL);
+        g_autofree gchar *block = setEnd ? g_strndup(set, (gsize)(setEnd - set)) : NULL;
+        if (!block)
+        {
+            break;
+        }
+        if (SetIs(block, video ? "video" : "audio"))
+        {
+            SetAbsolute(out, block, base);
+            ++n;
+        }
+        else if (video && !SetIs(block, "audio"))
+        {
+            SetAbsolute(out, block, base);
+        }
+        set = strstr(setEnd, "<AdaptationSet");
+    }
+    return n;
+}
+
+/* the namespaces of the audio MPD the video MPD does not declare: an
+ * undeclared prefix (cenc:pssh) is an error for the XML parser */
+static void MpdNamespaces(GString *out, const gchar *vmpd, const gchar *ampd)
+{
+    const gchar *vgt = strchr(vmpd, '>');
+    const gchar *agt = strchr(ampd, '>');
+    const gchar *p = ampd;
+    while ((p = g_strstr_len(p, agt - p, "xmlns:")))
+    {
+        const gchar *q = g_strstr_len(p, agt - p, "=\"");
+        const gchar *e = q ? strchr(q + 2, '"') : NULL;
+        g_autofree gchar *name = NULL;
+        if (!e || e > agt)
+        {
+            break;
+        }
+        name = g_strndup(p, (gsize)(q + 1 - p));
+        if (!g_strstr_len(vmpd, vgt - vmpd, name))
+        {
+            g_string_append_c(out, ' ');
+            g_string_append_len(out, p, e + 1 - p);
+        }
+        p = e;
+    }
+}
+
+/*
+ * The video MPD with the audio of the audio MPD, period by period; every set
+ * keeps its own place (an absolute BaseURL). NULL: they do not fit together.
+ */
+static gchar *MpdMerge(const gchar *v, const gchar *vuri, const gchar *a, const gchar *auri)
+{
+    const gchar *vmpd = strstr(v, "<MPD");
+    const gchar *ampd = strstr(a, "<MPD");
+    const gchar *vp = vmpd ? NextPeriod(vmpd) : NULL;
+    const gchar *ap = ampd ? NextPeriod(ampd) : NULL;
+    const gchar *vgt = vp ? strchr(vmpd, '>') : NULL;
+    g_autofree gchar *vtype = NULL;
+    g_autofree gchar *atype = NULL;
+    g_autofree gchar *vstart = NULL;
+    g_autofree gchar *astart = NULL;
+    g_autofree gchar *vbase = NULL;
+    g_autofree gchar *abase = NULL;
+    const gchar *loc;
+    GString *out;
+    if (!vp || !ap || !vgt || vgt > vp)
+    {
+        return NULL;
+    }
+    vtype = XmlAttr(vmpd, "type");
+    atype = XmlAttr(ampd, "type");
+    vstart = XmlAttr(vmpd, "availabilityStartTime");
+    astart = XmlAttr(ampd, "availabilityStartTime");
+    if (g_strcmp0(vtype, "dynamic") ? !g_strcmp0(atype, "dynamic")
+                                    : (g_strcmp0(atype, "dynamic") || g_strcmp0(vstart, astart)))
+    {
+        /* one live, one not, or two live time lines */
+        return NULL;
+    }
+    vbase = MpdBase(vmpd, vp, vuri);
+    abase = MpdBase(ampd, ap, auri);
+    out = g_string_new(NULL);
+    g_string_append_len(out, v, vgt - v);
+    MpdNamespaces(out, vmpd, ampd);
+    g_string_append_len(out, vgt, vp - vgt);
+    /* a live MPD's own address would take the updates past the proxy */
+    while ((loc = strstr(out->str, "<Location")))
+    {
+        const gchar *locEnd = ElementEnd(loc, "Location", NULL);
+        if (!locEnd)
+        {
+            break;
+        }
+        g_string_erase(out, loc - out->str, locEnd - loc);
+    }
+    while (vp && ap)
+    {
+        const gchar *vend = ElementEnd(vp, "Period", NULL);
+        const gchar *aend = ElementEnd(ap, "Period", NULL);
+        const gchar *vset = vend ? g_strstr_len(vp, vend - vp, "<AdaptationSet") : NULL;
+        const gchar *aset = aend ? g_strstr_len(ap, aend - ap, "<AdaptationSet") : NULL;
+        const gchar *next;
+        if (!vset || !aset || g_strstr_len(ap, aset - ap, "<Segment"))
+        {
+            /* no sets, or segments given for the whole audio period */
+            break;
+        }
+        g_string_append_len(out, vp, vset - vp);
+        if (!PeriodSets(out, vp, vend, vbase, TRUE) || !PeriodSets(out, ap, aend, abase, FALSE))
+        {
+            break;
+        }
+        g_string_append(out, "</Period>");
+        next = NextPeriod(vend);
+        ap = NextPeriod(aend);
+        if (!next && !ap)
+        {
+            g_string_append(out, vend);
+            return g_string_free(out, FALSE);
+        }
+        if (next)
+        {
+            g_string_append_len(out, vend, next - vend);
+        }
+        vp = next;
+    }
+    g_string_free(out, TRUE);
+    return NULL;
+}
+
+/* PX_PAIR "<video>\n<audio>": both MPDs read again (live: every update) */
+static gchar *MpdMergeFetch(const gchar *origin)
+{
+    g_auto(GStrv) uris = g_strsplit(origin + strlen(PX_PAIR), "\n", 2);
+    g_autofree gchar *vfinal = NULL;
+    g_autofree gchar *afinal = NULL;
+    g_autofree gchar *v = NULL;
+    g_autofree gchar *a = NULL;
+    gchar *doc;
+    gchar *one;
+    if (!uris[0] || !uris[1])
+    {
+        return NULL;
+    }
+    v = FetchR(uris[0], NULL, FETCH_MAX, &vfinal);
+    a = v ? FetchR(uris[1], NULL, FETCH_MAX, &afinal) : NULL;
+    doc = a ? MpdMerge(v, vfinal ? vfinal : uris[0], a, afinal ? afinal : uris[1]) : NULL;
+    one = doc ? MpdWebmRewrite(doc, uris[0]) : NULL;
+    if (one)
+    {
+        g_free(doc);
+        doc = one;
+    }
+    return doc;
+}
+
+/* two playlists of the same kind: what to play, NULL when they do not fit */
+static gchar *PairPlaylists(const gchar *video, const gchar *vfinal, const gchar *vtext,
+                            const gchar *audio, const gchar *afinal, const gchar *atext,
+                            PairKind_t kind, gboolean *pb3)
+{
+    guint before = KeysNew();
+    gchar *play = NULL;
+    if (PAIR_HLS == kind)
+    {
+        g_autofree gchar *v = NULL;
+        g_autofree gchar *a = NULL;
+        if (strstr(vtext, "#EXT-X-STREAM-INF") || strstr(atext, "#EXT-X-STREAM-INF"))
+        {
+            LogDiag("pair: a master playlist as video or audio, played as two streams");
+            return NULL;
+        }
+        v = PairHlsUri(video, vfinal, vtext);
+        a = PairHlsUri(audio, afinal, atext);
+        play = v && a ? PairHls(v, a) : NULL;
+        LogDiag("pair: video + audio HLS as one master playlist %s", play ? play : "failed");
+    }
+    else
+    {
+        g_autofree gchar *whole = MpdMerge(vtext, vfinal ? vfinal : video, atext, afinal ? afinal : audio);
+        g_autofree gchar *type = whole ? XmlAttr(strstr(whole, "<MPD"), "type") : NULL;
+        g_autofree gchar *origin = NULL;
+        if (!whole)
+        {
+            LogDiag("pair: the video and the audio MPD do not fit together");
+            return NULL;
+        }
+        KeysFromMpd(whole);
+        g_mpd_webm = strstr(whole, "video/webm") != NULL;
+        *pb3 = strstr(whole, "<SegmentBase") != NULL;
+        if (!g_strcmp0(type, "dynamic"))
+        {
+            origin = g_strdup_printf(PX_PAIR "%s\n%s", video, audio);
+        }
+        else
+        {
+            g_autofree gchar *one = MpdWebmRewrite(whole, video);
+            origin = g_strconcat(PX_DOC, one ? one : whole, NULL);
+        }
+        play = ProxyUrl(origin);
+        LogDiag("pair: video + audio DASH as one MPD %s", play ? play : "failed");
+    }
+    if (KeysNew() != before)
+    {
+        CencRegister();
+    }
+    return play;
+}
+
+/*
+ * -x: video and audio as one manifest through the proxy.
+ *  - two HLS media playlists: a master playlist
+ *  - two MPDs: one MPD with the video of the first, the audio of the second
+ *  - a video and an audio MP4 that both start with an index (YouTube's DASH
+ *    files, "&suburi=" from the YouTube plugin): one on-demand MPD. With
+ *    playbin's suburi the two qtdemux play in push mode and cannot seek
+ *    fragments - every seek and fast forward failed; dashdemux seeks by the
+ *    index.
+ * NULL: not such a pair, played as before; *webm then says whether the video
+ * is WebM (YouTube's VP9). *pb3: an MPD the own DASH pipeline cannot seek.
+ */
+gchar *DrmPair(const gchar *video, const gchar *audio, gboolean *webm, gboolean *pb3)
+{
+    Mp4Head_t vh = { 0 };
+    Mp4Head_t ah = { 0 };
     double duration;
+    gsize vlen = 0;
+    gsize alen = 0;
+    PairKind_t kind;
+    g_autofree gchar *vfinal = NULL;
+    g_autofree gchar *afinal = NULL;
+    g_autofree gchar *vhead = NULL;
+    g_autofree gchar *ahead = NULL;
     g_autofree gchar *vrep = NULL;
     g_autofree gchar *arep = NULL;
     g_autofree gchar *doc = NULL;
-    gchar *play;
+    gchar *play = NULL;
 
-    if (!video || !audio ||
-        !(g_str_has_prefix(video, "http://") || g_str_has_prefix(video, "https://")) ||
-        !(g_str_has_prefix(audio, "http://") || g_str_has_prefix(audio, "https://")) ||
-        HttpPathEndsWith(video, ".mpd") || HttpPathEndsWith(video, ".m3u8") ||
-        HttpPathEndsWith(audio, ".m3u8"))
+    *pb3 = FALSE;
+    if (!HttpUri(video) || !HttpUri(audio))
     {
         return NULL;
     }
     g_prep_cancel = FALSE;
     g_prep_thread = g_thread_self();
-    ok = PairHead(video, &vh, webm) && PairHead(audio, &ah, NULL);
+    vhead = FetchR(video, &vlen, PAIR_HEAD, &vfinal);
+    kind = PairKind(vhead);
+    if (webm)
+    {
+        /* the EBML magic: a WebM / Matroska file */
+        *webm = vhead && vlen >= 4 && 0 == memcmp(vhead, "\x1a\x45\xdf\xa3", 4);
+    }
+    if (PAIR_FILE != kind || (vhead && Mp4Head((const guint8 *)vhead, vlen, &vh)))
+    {
+        ahead = FetchR(audio, &alen, PAIR_HEAD, &afinal);
+    }
+    if (PAIR_FILE != kind)
+    {
+        if (PAIR_DASH == kind && vlen >= PAIR_HEAD)
+        {
+            g_free(vhead);
+            vhead = Fetch(video, NULL);
+        }
+        if (PAIR_DASH == kind && alen >= PAIR_HEAD)
+        {
+            g_free(ahead);
+            ahead = Fetch(audio, NULL);
+        }
+        if (vhead && ahead && !g_prep_cancel && PairKind(ahead) == kind && ProxyStart())
+        {
+            play = PairPlaylists(video, vfinal, vhead, audio, afinal, ahead, kind, pb3);
+        }
+        g_prep_thread = NULL;
+        return play;
+    }
     g_prep_thread = NULL;
-    if (!ok)
+    if (!ahead || !Mp4Head((const guint8 *)ahead, alen, &ah))
     {
         LogDiag("pair: video / audio not both indexed MP4, played as two streams");
         return NULL;
@@ -1304,6 +1730,9 @@ gchar *DrmPairMpd(const gchar *video, const gchar *audio, gboolean *webm)
     {
         return NULL;
     }
+    /* playbin3: the own DASH pipeline (dashdemux) brings new pads on a fast
+     * forward seek of its SegmentBase streams and stops (not linked) */
+    *pb3 = TRUE;
     g_mpd_webm = FALSE;
     play = ProxyUrl(doc);
     LogDiag("pair: video + audio MP4 as an on-demand MPD %s (%.1f s, index %" G_GUINT64_FORMAT

@@ -172,11 +172,11 @@ gstplayer2 <url or file> [options]
 | `-i <n>` | audio track to start with (index of `a_l`) |
 | `-e` | embedded subtitles on (text subtitles as `PLAYBACK_SUBTITLE`) |
 | `-G <dir>` | picture subtitles (PGS, DVB, VobSub) as PNG files in `<dir>` and `s_a` (as exteplayer3 `-G`; an absolute path of letters, digits, `/ . _ - +`); implies `-e`. The directory is emptied at the start and at the end, the front end deletes a file once its page is over |
-| `-x <uri>` | the sound from a separate stream (playbin's `suburi`, as exteplayer3 `-x`), e.g. YouTube's video-only and audio-only formats; a url, an absolute or a relative path. `<url>&suburi=<uri>` (as ServiceApp passes YouTube) is split the same way. Not with a DASH manifest |
+| `-x <uri>` | the sound from a separate stream (playbin's `suburi`, as exteplayer3 `-x`), e.g. YouTube's video-only and audio-only formats; a url, an absolute or a relative path. `<url>&suburi=<uri>` (as ServiceApp passes YouTube) is split the same way. Two HLS media playlists or two DASH manifests (known by their content, any extension) play as one manifest through the playlist proxy: one stream for the demuxer, seeks and keys as usual |
 | `-W <W>x<H>` | the window the picture subtitles are scaled to (default 1280x720; exteplayer3 has `-W` / `-H`, here `-H` is a header) |
 | `-H <key>=<value>` | HTTP header (repeatable); `proxy`, `proxy-id`, `proxy-pw` set the proxy |
 | `-s <KB>` | buffer size of a network stream |
-| `-d <s>` | buffer duration of a network stream (0: the default 2 s, not "no time limit") |
+| `-d <s>` | buffer duration of a network stream (0: the default 2 s, not "no time limit"; HLS: at most 20 s) |
 | `-p <template>` | download buffer file (progressive download), with `-r` |
 | `-r <KB>` | maximum size of the download buffer file |
 | `-t <ms>` | read timeout of a growing local file (`ifd://`, needs gst-ifdsrc); 0 = plain file |
@@ -258,7 +258,7 @@ and skips the others.
 
 | Message | Content |
 |---|---|
-| `GSTPLAYER_EXTENDED` | at the start: `version` (10000 + n for GStreamer 1.x), `gst_ver_major`, and one key per feature: `start` (`--start`), `c_l` (chapters and `cl`), `seekms` (seconds with a fraction, `ga`), `playbin3` (`--playbin3` / `--playbin`), `drmkey` (`--key`), `gsub` (`-G`), `xaudio` (`-x`) |
+| `GSTPLAYER_EXTENDED` | at the start: `version` (10000 + n for GStreamer 1.x), `gst_ver_major`, and one key per feature: `start` (`--start`), `c_l` (chapters and `cl`), `seekms` (seconds with a fraction, `ga`), `playbin3` (`--playbin3` / `--playbin`), `drmkey` (`--key`), `gsub` (`-G`), `xaudio` (`-x`), `xlists` (`-x` with two HLS playlists or DASH manifests) |
 | `PLAYBIN` | before the start: the pipeline that plays, `v` 3 = playbin3, 2 = playbin (or the DASH pipeline) |
 | `PLAYBACK_PLAY` | the start was accepted (`sts` 0) |
 | `PLAYBACK_OPEN` | as exteplayer3: `OutputName` ("gstreamer"), `file`, `sts` 0 when the stream prerolled the first time (before the track lists), `sts` < 0 when the open failed (exit code 10) |
@@ -328,6 +328,7 @@ and `-v fakevideosink -a fakeaudiosink` (or `fakesink`) plays without the receiv
 
 | Version | Changes |
 |---|---|
+| 10049 | `-x` with two HLS media playlists (video and sound separate, e.g. VixSrc) or two DASH manifests: joined to one master playlist / one MPD through the playlist proxy, also without `.m3u8` / `.mpd` in the url and for live streams; `GSTPLAYER_EXTENDED` `xlists`; the address of the proxy no longer goes to the servers as `Referer`; an HLS film with a sound of its own starts under a large `-d` / `-s` (it waited until the sound alone filled the buffer); YouTube's MP4 pair also plays without the adaptivedemux2 plugin (was: missing a plug-in) |
 | 10048 | HDR type: HLG / HDR10 from the HEVC SEI or the sink's `eventGammaChanged` also when the caps say only BT.2020 (HLG with the BT.2020 transfer in the VUI was `hdr` 3, other HDR); `cr` `bt2020` also from a colorimetry in numbers |
 | 10047 | `m_t` only for a stream without video: the video counts as soon as decodebin exposes it (with playbin a MKV was ready before its video track was counted, and its title or the name of its subtitle track went out as the song); the tags that reach the subtitle or video sink are no song |
 | 10046 | H.264 in MKV / MP4 with more than one SPS or PPS in the avcC (ffmpeg remuxes of TS recordings write them twice): `dvbvideosink` reads exactly one of each and set no codec data - black picture under playbin, an early end without audio; the sink now gets the first SPS and the first PPS |

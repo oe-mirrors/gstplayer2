@@ -40,7 +40,7 @@ HEADER_ARGS = []
 for key, value in HEADERS.items():
     HEADER_ARGS += ['-H', '%s=%s' % (key, value)]
 
-VERSION = 10048
+VERSION = 10049
 FAILED = []
 
 
@@ -51,6 +51,8 @@ REQUESTS_LOCK = threading.Lock()
 SLOW_SEGMENTS = [0]
 # /live/: requests so far, how many get the stream
 LIVE_SERVES = [0, 0]
+# /dyn/: availabilityStartTime of the live MPDs
+DYN_START = ['']
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -64,6 +66,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # a server that accepts and never answers: the open hangs
             time.sleep(30)
             return None
+        if self.path.startswith('/noext/playlist'):
+            # a playlist without an extension: /noext/playlist?type=video
+            self.path = '/hlspair/%s.m3u8' % ('v' if 'type=video' in self.path else 'a')
+        elif self.path.startswith('/noext/'):
+            self.path = '/hlspair/' + self.path[len('/noext/'):]
+        if self.path.startswith('/dyn/') and self.path.endswith('.mpd'):
+            return self.dynamic_mpd()
+        if self.path.startswith('/dyn/'):
+            self.path = self.path[len('/dyn'):]
         if self.path.startswith('/live/'):
             return self.live_ts()
         if self.path.startswith('/redir/'):
@@ -79,6 +90,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # DASH in about real time: fakesink plays as fast as the data comes
             time.sleep(SLOW_SEGMENTS[0])
         return super().do_GET()
+
+    def dynamic_mpd(self):
+        # a live MPD: the static one with a time line that began 10 s before
+        # the test, asked again every 2 s
+        with open(os.path.join(MEDIA, *self.path.split('/')[2:]), encoding='utf-8') as f:
+            text = f.read()
+        text = text.replace('type="static"', 'type="dynamic" availabilityStartTime="%s" minimumUpdatePeriod="PT2S"' % DYN_START[0])
+        body = text.encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/dash+xml')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return None
 
     def live_ts(self):
         # a live TS as an IPTV server sends it: no Content-Length, about 2 s
@@ -926,6 +951,85 @@ def test_hls_cenc(tmp, base):
               repr(lengths) + '\n' + run.dump())
 
 
+def test_separate_playlists(tmp, base):
+    # 10049: -x with two HLS playlists / two MPDs plays as one manifest
+    # through the proxy
+    for tag, video, audio, extra, segments in (
+            ('xhls', 'hlspair/v.m3u8', 'hlspair/a.m3u8', HEADER_ARGS, ('/hlspair/v', '/hlspair/a')),
+            ('xhls-pb3', 'hlspair/v.m3u8', 'hlspair/a.m3u8', ['--playbin3'], ('/hlspair/v', '/hlspair/a')),
+            ('xhls-noext', 'noext/playlist?type=video', 'noext/playlist?type=audio', HEADER_ARGS, ('/noext/v', '/noext/a')),
+            ('xhls-aes', 'hlsaes/v.m3u8', 'hlsaes/a.m3u8', HEADER_ARGS, ('/hlsaes/v', '/hlsaes/a')),
+            ('xhls-jpg', 'hlsjpg/v.m3u8', 'hlsjpg/a.m3u8', [], ('/hlsjpg/v', '/hlsjpg/a')),
+            ('xdash', 'dash-vonly/manifest.mpd', 'dash-aonly/manifest.mpd', HEADER_ARGS, ('/dash-vonly/chunk', '/dash-aonly/chunk')),
+            # the video MPD has two sounds of its own: not loaded
+            ('xdash-multi', 'dash-multi/manifest.mpd', 'dash-aonly/manifest.mpd', [], ('/dash-multi/chunk', '/dash-aonly/chunk'))):
+        print('%s: video + audio playlist, seek gf6' % tag)
+        with REQUESTS_LOCK:
+            del REQUESTS[:]
+        dash = tag.startswith('xdash')
+        # the DASH pipeline has no decoders: fakesink, slowed down by the
+        # server (as test_dash_switch)
+        SLOW_SEGMENTS[0] = 0.7 if dash else 0
+        try:
+            run = Run(['%s/%s' % (base, video), '-x', '%s/%s' % (base, audio)] + extra + (SINKS if dash else SYNC_SINKS),
+                      timeout=60, commands=[(2, 'gf6'), (1.5, 'j'), (0.3, 'q')])
+        finally:
+            SLOW_SEGMENTS[0] = 0
+        with REQUESTS_LOCK:
+            requests = list(REQUESTS)
+        paths = [p for p, _ in requests]
+        common_checks(tag, run, expect_eos=False)
+        ext = run.events('GSTPLAYER_EXTENDED')
+        check('%s: feature key xlists' % tag, bool(ext) and ext[0].get('xlists') == 1, repr(ext))
+        check('%s: no GST_ERROR' % tag, not run.events('GST_ERROR'), repr(run.events('GST_ERROR')) + '\n' + run.dump())
+        lists = [tracks for tracks in run.events('a_l') if tracks]
+        check('%s: one audio track' % tag, bool(lists) and len(lists[-1]) == 1, repr(run.events('a_l')) + '\n' + run.dump())
+        check('%s: video track' % tag, any(v.get('w') for v in run.events('v_c')), repr(run.events('v_c')) + '\n' + run.dump())
+        for prefix in segments:
+            check('%s: segments %s*' % (tag, prefix), len([p for p in paths if p.startswith(prefix)]) >= 2, repr(paths))
+        seeks = run.events('PLAYBACK_SEEK_ABS')
+        check('%s: seek sts 0' % tag, bool(seeks) and seeks[0].get('sts') == 0, repr(seeks) + '\n' + run.dump())
+        js = [j.get('ms', 0) for j in run.events('J')]
+        # HLS seeks go to the start of a segment (4 s); 3.5 s without a seek
+        check('%s: position after the seek 5..12.1 s' % tag, bool(js) and 5000 <= js[-1] <= 12100, repr(js) + '\n' + run.dump())
+        referers = [(p, h['Referer']) for p, h in requests if '/p/' in h.get('Referer', '')]
+        check('%s: no Referer of the proxy' % tag, not referers, repr(referers[:3]))
+        if extra is HEADER_ARGS:
+            header_checks(tag, requests, lambda p: True, 'everything')
+
+    # E2iPlayer's buffer options: the start waited until the sound alone had
+    # filled 10 MB (0.3 s a segment: all 60 of the film take longer)
+    print('xhls-buffer: starts with -d 18000 -s 10240')
+    SLOW_SEGMENTS[0] = 0.3
+    with REQUESTS_LOCK:
+        del REQUESTS[:]
+    try:
+        run = Run(['%s/hlslong/v.m3u8' % base, '-x', '%s/hlslong/a.m3u8' % base, '-d', '18000', '-s', '10240'] + SYNC_SINKS,
+                  timeout=60, commands=[(12, 'j'), (0.3, 'q')])
+    finally:
+        SLOW_SEGMENTS[0] = 0
+    common_checks('xhls-buffer', run, expect_eos=False)
+    js = [j.get('ms', 0) for j in run.events('J')]
+    check('xhls-buffer: plays after 12 s', bool(js) and js[-1] >= 2000, repr(js) + '\n' + run.dump())
+    with REQUESTS_LOCK:
+        count = len([p for p, _ in REQUESTS if '/chunk-a' in p])
+    check('xhls-buffer: not all of the sound loaded', count < 40, repr(count))
+
+    print('xdash-live: two live MPDs, both updated')
+    DYN_START[0] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 10))
+    with REQUESTS_LOCK:
+        del REQUESTS[:]
+    run = Run(['%s/dyn/dash-vonly/manifest.mpd' % base, '-x', '%s/dyn/dash-aonly/manifest.mpd' % base] + SINKS,
+              timeout=60, commands=[(6, 'j'), (0.3, 'q')])
+    with REQUESTS_LOCK:
+        paths = [p for p, _ in REQUESTS]
+    common_checks('xdash-live', run, expect_eos=False)
+    check('xdash-live: audio track', any(run.events('a_l')), repr(run.events('a_l')) + '\n' + run.dump())
+    for name in ('/dyn/dash-vonly/', '/dyn/dash-aonly/'):
+        check('xdash-live: %s asked again' % name, paths.count(name + 'manifest.mpd') >= 3, repr(paths))
+        check('xdash-live: %s segments' % name, any(p.startswith(name + 'chunk') for p in paths), repr(paths))
+
+
 def test_mpd_in_query(tmp, base):
     print('HLS URL with ".mpd" in the query (must not use the DASH pipeline)')
     run = Run(['%s/hls/index.m3u8?src=file.mpd' % base] + SINKS, timeout=60)
@@ -966,6 +1070,7 @@ def main():
     test_tracks_dash(tmp, base)
     test_tracks_ifd_live_mkv(tmp)
     test_separate_audio(tmp, base)
+    test_separate_playlists(tmp, base)
     server.shutdown()
     print('\n%d failed check(s)' % len(FAILED))
     for name in FAILED:

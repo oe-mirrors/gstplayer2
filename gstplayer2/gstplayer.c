@@ -848,14 +848,15 @@ int main(int argc,char* argv[])
     signal(SIGINT, SigHandler);
     signal(SIGABRT, AbortHandler);
     /* inform client that we can handle additional commands */
-    int ver = 10048;
+    int ver = 10049;
     /* the same feature keys as EPLAYER3_EXTENDED: start = --start, c_l = the
      * chapter list (and the command cl), seekms = gf/gc with a fraction and
      * ga<seconds> (keyframe at or after); playbin3 = --playbin3; drmkey =
      * --key kid:key (CENC, as exteplayer3); gsub = -G / -W (PGS, DVB, DVD
      * subtitles as PNG files and s_a, as exteplayer3 -G); xaudio = -x <uri>
-     * and "&suburi=" (the sound from a separate stream, as exteplayer3 -x) */
-    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1,\"drmkey\":1,\"gsub\":1,\"xaudio\":1}}\n", ver, GST_VERSION_MAJOR);
+     * and "&suburi=" (the sound from a separate stream, as exteplayer3 -x); xlists = -x also
+     * joins two HLS playlists or two MPDs (DrmPair) */
+    fprintf(stderr, "{\"GSTPLAYER_EXTENDED\":{\"version\":%d,\"gst_ver_major\":%d,\"start\":1,\"c_l\":1,\"seekms\":1,\"playbin3\":1,\"drmkey\":1,\"gsub\":1,\"xaudio\":1,\"xlists\":1}}\n", ver, GST_VERSION_MAJOR);
 
     int c;
     opterr = 0;
